@@ -1,5 +1,6 @@
 package com.khoai.recorder
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,8 @@ import android.app.Service
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -15,8 +18,12 @@ import android.hardware.display.VirtualDisplay
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.MotionEvent
@@ -25,6 +32,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 
 class FloatingRecorderService : Service() {
 
@@ -35,12 +43,9 @@ class FloatingRecorderService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var mediaRecorder: MediaRecorder? = null
+    private var currentVideoUri: Uri? = null
+    private var currentPfd: ParcelFileDescriptor? = null
     private var isRecording = false
-
-    // Thông số tối ưu cho Samsung Galaxy A07 (720p @ 30fps)
-    private val width = 720
-    private val height = 1600
-    private val dpi = 300
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -79,13 +84,17 @@ class FloatingRecorderService : Service() {
             .setContentText("Dang quay man hinh...")
             .setSmallIcon(R.drawable.ic_tile)
             .build()
-        startForeground(1, notification)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(1, notification)
+        }
     }
 
     private fun showFloatingBubble() {
         if (bubbleView != null) return
 
-        // Tạo thanh bong bóng gồm 3 nút: [REC/STOP] | [SHOT] | [X]
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(16, 12, 16, 12)
@@ -115,7 +124,6 @@ class FloatingRecorderService : Service() {
             y = 300
         }
 
-        // Xử lý kéo thả bong bóng
         var initialX = 0
         var initialY = 0
         var initialTouchX = 0f
@@ -140,7 +148,6 @@ class FloatingRecorderService : Service() {
             }
         }
 
-        // Nút Quay / Dừng
         btnRecord.setOnClickListener {
             if (!isRecording) {
                 val permIntent = Intent(this, TransparentPermissionActivity::class.java).apply {
@@ -152,22 +159,19 @@ class FloatingRecorderService : Service() {
             }
         }
 
-        // Nút Chụp màn hình 1 chạm
         btnShot.setOnClickListener {
             val acc = ScreenCaptureAccessibilityService.instance
             if (acc != null) {
-                // Ẩn tạm bong bóng 150ms để không dính vào ảnh chụp
                 bubbleView?.visibility = View.INVISIBLE
                 container.postDelayed({
                     acc.takeScreenshotNow()
                     container.postDelayed({ bubbleView?.visibility = View.VISIBLE }, 300)
                 }, 150)
             } else {
-                Toast.makeText(this, "Chua bat Accessibility cho chup anh", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Chua bat Accessibility", Toast.LENGTH_SHORT).show()
             }
         }
 
-        // Nút Đóng bong bóng
         btnClose.setOnClickListener {
             if (isRecording) stopRecording()
             stopSelf()
@@ -195,40 +199,66 @@ class FloatingRecorderService : Service() {
     }
 
     private fun startRecording(resultCode: Int, data: Intent) {
-        // Lưu video thẳng vào thư mục Movies/KhoaiRecorder qua MediaStore
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, "REC_${System.currentTimeMillis()}.mp4")
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/KhoaiRecorder")
+        try {
+            val metrics = resources.displayMetrics
+            val width = (metrics.widthPixels / 16) * 16
+            val height = (metrics.heightPixels / 16) * 16
+            val dpi = metrics.densityDpi
+
+            val hasMic = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+
+            // Lưu vào DCIM/KhoaiRecorder và đánh dấu IS_PENDING = 1 khi đang ghi
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, "REC_${System.currentTimeMillis()}.mp4")
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/KhoaiRecorder")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Khong tao duoc file MediaStore")
+            val pfd = contentResolver.openFileDescriptor(uri, "w")
+                ?: throw IllegalStateException("Khong mo duoc FileDescriptor")
+
+            currentVideoUri = uri
+            currentPfd = pfd
+
+            mediaRecorder = MediaRecorder(this).apply {
+                if (hasMic) setAudioSource(MediaRecorder.AudioSource.MIC)
+                setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setOutputFile(pfd.fileDescriptor)
+                setVideoSize(width, height)
+                setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                if (hasMic) setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setVideoEncodingBitRate(5_000_000)
+                setVideoFrameRate(30)
+                prepare()
+            }
+
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjection = mpm.getMediaProjection(resultCode, data)
+
+            mediaProjection?.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    if (isRecording) stopRecording()
+                }
+            }, Handler(Looper.getMainLooper()))
+
+            virtualDisplay = mediaProjection?.createVirtualDisplay(
+                "KhoaiDisplay", width, height, dpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                mediaRecorder?.surface, null, null
+            )
+
+            mediaRecorder?.start()
+            isRecording = true
+            btnRecord.text = "STOP"
+        } catch (e: Exception) {
+            Toast.makeText(this, "Loi: ${e.message}", Toast.LENGTH_LONG).show()
+            stopForeground(STOP_FOREGROUND_REMOVE)
         }
-        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return
-        val pfd = contentResolver.openFileDescriptor(uri, "w") ?: return
-
-        mediaRecorder = MediaRecorder(this).apply {
-            setAudioSource(MediaRecorder.AudioSource.MIC)
-            setVideoSource(MediaRecorder.VideoSource.SURFACE)
-            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            setOutputFile(pfd.fileDescriptor)
-            setVideoSize(width, height)
-            setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            setVideoEncodingBitRate(5_000_000) // 5 Mbps
-            setVideoFrameRate(30)
-            prepare()
-        }
-
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjection = mpm.getMediaProjection(resultCode, data)
-
-        virtualDisplay = mediaProjection?.createVirtualDisplay(
-            "KhoaiDisplay", width, height, dpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            mediaRecorder?.surface, null, null
-        )
-
-        mediaRecorder?.start()
-        isRecording = true
-        btnRecord.text = "STOP"
     }
 
     private fun stopRecording() {
@@ -238,16 +268,30 @@ class FloatingRecorderService : Service() {
             mediaRecorder?.release()
         } catch (_: Exception) {}
 
+        try {
+            currentPfd?.close()
+        } catch (_: Exception) {}
+
+        // Gỡ cờ IS_PENDING để Bộ sưu tập hiển thị video ngay lập tức
+        currentVideoUri?.let { uri ->
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.IS_PENDING, 0)
+            }
+            contentResolver.update(uri, values, null, null)
+        }
+
         virtualDisplay?.release()
         mediaProjection?.stop()
 
         mediaRecorder = null
+        currentPfd = null
+        currentVideoUri = null
         virtualDisplay = null
         mediaProjection = null
         isRecording = false
         btnRecord.text = "REC"
         stopForeground(STOP_FOREGROUND_REMOVE)
-        Toast.makeText(this, "Da luu video vao Movies/KhoaiRecorder", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Da luu vao DCIM/KhoaiRecorder", Toast.LENGTH_SHORT).show()
     }
 
     override fun onDestroy() {

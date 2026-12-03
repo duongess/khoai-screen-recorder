@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "com.khoai.recorder"
-        minSdk = 29 // Android 10+ (A07 chạy Android 14/15)
+        minSdk = 29
         targetSdk = 34
         versionCode = 1
         versionName = "1.0"
